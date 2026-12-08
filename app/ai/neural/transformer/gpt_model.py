@@ -54,10 +54,26 @@ class GPTModel:
 
         self.ln_gamma = np.ones(embed_dim, dtype=np.float64)
         self.ln_beta = np.zeros(embed_dim, dtype=np.float64)
-        self.lm_head = Linear(embed_dim, vocab_size)
+        # La salida lleva bias: permite aprender la distribución unigrama de
+        # tokens directamente (sin gastar capacidad de embeddings en ella).
+        self.lm_head = Linear(embed_dim, vocab_size, bias=True)
 
         self._cache_pos = 0
         self._forward_cache: dict[str, any] = {}
+
+    def init_lm_bias_from_counts(self, counts: "np.ndarray", floor: float = 1.0) -> None:
+        """Inicializa el bias de salida con log-frecuencias (modelo unigrama).
+
+        Partir del unigrama (en vez de logits ~0 = uniforme) ahorra las primeras
+        pasadas: el modelo empieza en la pérdida unigrama (p. ej. 5.08) y solo
+        tiene que aprender el contexto. `counts` es un vector [vocab_size] con
+        la frecuencia de cada token en el corpus de entrenamiento.
+        """
+        if self.lm_head.bias is None:
+            return
+        counts = np.asarray(counts, dtype=np.float64)
+        probs = (counts + floor) / (counts.sum() + floor * len(counts))
+        self.lm_head.bias = np.log(probs)
 
     def forward(self, token_ids: list[int], use_cache: bool = False) -> list[list[float]]:
         seq_len = len(token_ids)
@@ -145,6 +161,8 @@ class GPTModel:
         Xin = np.asarray([ln_out[i] for i in positions], dtype=np.float64)       # [P, embed]
         d_input = Grad @ self.lm_head.weight.T                                   # [P, embed]
         self.lm_head.weight -= lr * (Xin.T @ Grad)                               # [embed, vocab]
+        if self.lm_head.bias is not None:
+            self.lm_head.bias -= lr * Grad.sum(axis=0)                           # [vocab]
 
         # 2) LayerNorm final por posición (vectorizado), actualización SGD una sola vez
         Xnorm = np.asarray([ln_xnorm[i] for i in positions], dtype=np.float64)   # [P, embed]
@@ -181,6 +199,7 @@ class GPTModel:
         self.token_embed.weight *= alpha
         self.pos_embed_weight *= alpha
         self.lm_head.weight *= alpha
+        # El bias no se regulariza (solo desplaza logits, no aporta capacidad).
         for block in self.blocks:
             block.attn.q_proj.weight *= alpha
             block.attn.k_proj.weight *= alpha
@@ -314,6 +333,7 @@ class GPTModel:
             "ln_gamma": _to_list(self.ln_gamma),
             "ln_beta": _to_list(self.ln_beta),
             "lm_head_weight": _to_list(self.lm_head.weight),
+            "lm_head_bias": _to_list(self.lm_head.bias) if self.lm_head.bias is not None else None,
         }
         block_states = []
         for block in self.blocks:
@@ -352,6 +372,11 @@ class GPTModel:
         self.lm_head.in_features = self.embed_dim
         self.lm_head.out_features = self.vocab_size
         self.lm_head.weight = np.asarray(state["lm_head_weight"], dtype=np.float64)
+        # Compatibilidad: checkpoints antiguos no traían bias de salida.
+        if state.get("lm_head_bias") is not None:
+            self.lm_head.bias = np.asarray(state["lm_head_bias"], dtype=np.float64)
+        else:
+            self.lm_head.bias = np.zeros(self.vocab_size, dtype=np.float64)
 
         self.blocks = [
             TransformerBlock(self.embed_dim, self.num_heads)
@@ -376,6 +401,7 @@ class GPTModel:
         params += self.max_seq_len * self.embed_dim
         params += self.embed_dim * 2
         params += self.embed_dim * self.vocab_size
+        params += self.vocab_size  # bias de salida (unigrama)
         for _ in self.blocks:
             params += self.embed_dim * self.embed_dim * 4
             params += self.embed_dim * (self.embed_dim * 4) * 2

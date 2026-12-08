@@ -28,8 +28,9 @@ class BPETokenizer:
         "<result>": 9,
     }
 
-    def __init__(self, vocab_size: int = 8000) -> None:
+    def __init__(self, vocab_size: int = 8000, word_aware: bool = False) -> None:
         self.vocab_size = vocab_size
+        self.word_aware = word_aware
         self.merges: list[tuple[str, str]] = []
         self.vocab: dict[str, int] = {}
         self.id_to_token: dict[int, str] = {}
@@ -165,6 +166,16 @@ class BPETokenizer:
         ns = self._n_special
         arrays = [np.asarray(self._tokenize_ids(text), dtype=np.int64) for text in texts]
 
+        # Modo word-aware: los tokens de espacio nunca se fusionan, así las
+        # piezas son sub-palabras dentro de una palabra (sin "a ", "en "…).
+        # Como ningún token fusionado llegará a contener espacio, basta con
+        # prohibir pares que toquen el id del espacio/salto/tab.
+        space_ids: list[int] = []
+        if self.word_aware:
+            for ch in (" ", "\n", "\t", "\r"):
+                if ch in self.vocab:
+                    space_ids.append(self.vocab[ch])
+
         num_merges = self.vocab_size - len(self.vocab)
         for merge_idx in range(num_merges):
             # estadísticas de pares sobre TODO el corpus en una sola pasada
@@ -182,6 +193,11 @@ class BPETokenizer:
                 break
             big = np.concatenate(pair_parts)
             counts = np.bincount(big)
+            if space_ids:
+                for ws in space_ids:
+                    # Fila a==ws y columna b==ws (combinado = a*bound + b)
+                    counts[ws * bound : (ws + 1) * bound] = 0
+                    counts[ws : bound * bound : bound] = 0
             best_id = int(np.argmax(counts))
             if counts[best_id] < 2:
                 break
@@ -256,6 +272,7 @@ class BPETokenizer:
             "vocab_size": self.vocab_size,
             "vocab": self.vocab,
             "merges": self.merges,
+            "word_aware": self.word_aware,
         }
         (path / "bpe.json").write_text(json.dumps(data, ensure_ascii=False, indent=2))
 
@@ -266,6 +283,7 @@ class BPETokenizer:
         self.vocab_size = data["vocab_size"]
         self.vocab = data["vocab"]
         self.merges = [tuple(m) for m in data["merges"]]
+        self.word_aware = bool(data.get("word_aware", False))
         self.id_to_token = {v: k for k, v in self.vocab.items()}
         self._is_trained = True
 

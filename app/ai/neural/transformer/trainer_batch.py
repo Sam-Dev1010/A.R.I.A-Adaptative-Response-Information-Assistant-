@@ -127,13 +127,16 @@ def forward_batched(model, tokens):
 
     # LayerNorm final
     out, xn, st = _ln_forward(x, model.ln_gamma, model.ln_beta)
+    logits = out @ model.lm_head.weight
+    if model.lm_head.bias is not None:
+        logits = logits + model.lm_head.bias[None, None, :]
     cache = {
         "tokens": tokens,
         "pre_ln": x,
         "ln_out": out,
         "ln_xnorm": xn,
         "ln_std": st,
-        "logits": out @ model.lm_head.weight,
+        "logits": logits,
         "blocks": block_caches,
     }
     return cache["logits"], cache
@@ -176,6 +179,9 @@ def backward_batched(model, targets, valid, cache, lr):
     dW = np.matmul(out.reshape(-1, embed).T, grad.reshape(-1, V))
     d_input = np.matmul(grad, model.lm_head.weight.T)         # [B,L,embed]
     model.lm_head.weight -= lr * dW
+    if model.lm_head.bias is not None:
+        # Mismo gradiente que el camino por secuencia, sumado sobre el lote.
+        model.lm_head.bias -= lr * grad.sum(axis=(0, 1))
 
     # LayerNorm final
     x, dgamma, dbeta = _ln_backward(d_input, cache["ln_xnorm"], cache["ln_std"],
